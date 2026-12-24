@@ -526,7 +526,7 @@ IOService *HoRNDIS::probe(IOService *provider, SInt32 *score) {
 		controlIf->getConfigurationDescriptor();
 	const InterfaceDescriptor *dataDesc =
 		StandardUSB::getNextInterfaceDescriptor(configDesc, desc);
-	bool match = isCDCDataInterface(dataDesc) &&
+	bool match = dataDesc != NULL && isCDCDataInterface(dataDesc) &&
 		(dataDesc->bInterfaceNumber == desc->bInterfaceNumber + 1);
 	if (!match) {
 		LOG(V_DEBUG, "Could not find CDC data interface right after control");
@@ -985,11 +985,11 @@ bool HoRNDIS::configureInterface(IONetworkInterface *netif) {
 IOReturn HoRNDIS::outputStart(IONetworkInterface *interface, IOOptionBits options)
 {
     mbuf_t m = NULL;
-    while (interface->dequeueOutputPackets(1, &m, NULL, NULL, NULL) == kIOReturnSuccess) {
-        IOReturn ret = this->outputPacket(m, NULL);
-        if (ret != kIOReturnSuccess) {
-            return ret;
-        }
+    // Leave packets in the queue while all buffers are in use.
+    // 'dataWriteComplete' signals the output thread when one is free again.
+    while (numFreeOutBufs > 0 &&
+           interface->dequeueOutputPackets(1, &m, NULL, NULL, NULL) == kIOReturnSuccess) {
+        this->outputPacket(m, NULL);
     }
 
     return kIOReturnNoResources;
@@ -1258,7 +1258,11 @@ void HoRNDIS::dataWriteComplete(void *obj, void *param, IOReturn rc, UInt32 tran
 	// Unstall the queue whenever the number of free buffers goes 0->1.
 	// I.e. we unstall it the moment we're able to write something into it:
 	if (me->numFreeOutBufs == 1) {
+#ifdef __PRIVATE_SPI__
+		me->fNetworkInterface->signalOutputThread();
+#else
 		me->getOutputQueue()->service();
+#endif
 	}
 }
 
@@ -1331,7 +1335,7 @@ void HoRNDIS::receivePacket(void *packet, UInt32 size) {
 			return;
 		}
 		
-		if ((data_ofs + data_len + 8) > msg_len) {
+		if (((uint64_t)data_ofs + data_len + 8) > msg_len) {
 			LOG(V_ERROR, "data bigger than msg?");
 			return;
 		}
@@ -1528,7 +1532,7 @@ int HoRNDIS::rndisQuery(void *buf, uint32_t oid, uint32_t in_len, void **reply, 
 	len = le32_to_cpu(u.get_c->len);
 	LOG(V_DEBUG, "RNDIS query completed");
 	
-	if ((8 + off + len) > RNDIS_CMD_BUF_SZ) {
+	if (((uint64_t)8 + off + len) > RNDIS_CMD_BUF_SZ) {
 		goto fmterr;
 	}
 	if (*reply_len != -1 && len != *reply_len) {
